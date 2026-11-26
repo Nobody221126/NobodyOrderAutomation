@@ -10,6 +10,9 @@
   <ItemGroup>
     <Compile Include="..\..\src\NobodyOrderAutomation\ShipAllBatchProcessor.cs" Link="ShipAllBatchProcessor.cs" />
     <Compile Include="..\..\src\NobodyOrderAutomation\ShipAllButtonLayout.cs" Link="ShipAllButtonLayout.cs" />
+    <Compile Include="..\..\src\NobodyOrderAutomation\ShipAllButtonRetryPolicy.cs" Link="ShipAllButtonRetryPolicy.cs" />
     <Compile Include="..\..\src\NobodyOrderAutomation\ShipmentCommitter.cs" Link="ShipmentCommitter.cs" />
+    <Compile Include="..\..\src\NobodyOrderAutomation\WarehouseViewRefresher.cs" Link="WarehouseViewRefresher.cs" />
+    <Compile Include="..\..\src\NobodyOrderAutomation\ShipAllButtonFeedback.cs" Link="ShipAllButtonFeedback.cs" />
   </ItemGroup>
 </Project>

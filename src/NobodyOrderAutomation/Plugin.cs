@@ -12,7 +12,7 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nobody221126.nobodyorderautomation";
     public const string PluginName = "Nobody Order Automation";
-    public const string PluginVersion = "1.0.0";
+    public const string PluginVersion = "1.1.0";
 
     internal static ManualLogSource ModLog { get; private set; } = null!;
 
@@ -34,7 +34,6 @@ public sealed class OrderAutomationController : MonoBehaviour
     private int? _batchTotal;
     private int _insufficientCount;
     private int _duplicateProtectedCount;
-    private readonly HashSet<int> _processedOrderIdsThisSession = new();
     private ShipAllButtonController? _shipAllButton;
 
     internal static bool FeatureEnabled => _instance != null;
@@ -61,7 +60,16 @@ public sealed class OrderAutomationController : MonoBehaviour
         }
 
         _shipAllButton?.Tick();
+    }
 
+    public void OnDestroy()
+    {
+        _shipAllButton?.Reset();
+        _shipAllButton = null;
+        if (ReferenceEquals(_instance, this))
+        {
+            _instance = null;
+        }
     }
 
     internal static bool TryBeginShipAll()
@@ -119,7 +127,6 @@ public sealed class OrderAutomationController : MonoBehaviour
                 orders);
             result = ShipAllBatchProcessor.Process(
                 snapshot,
-                _processedOrderIdsThisSession,
                 runtime,
                 ReportBatchEvent);
             completionReason = result.CompletionReason;
@@ -136,7 +143,7 @@ public sealed class OrderAutomationController : MonoBehaviour
         finally
         {
             int removedFromPanel = 0;
-            int hiddenRenderedRows = 0;
+            int reboundOrderCount = -1;
             try
             {
                 removedFromPanel = RemoveProcessedOrdersFromPanel(
@@ -152,10 +159,10 @@ public sealed class OrderAutomationController : MonoBehaviour
 
             try
             {
-                panel.RefreshPanel();
-                hiddenRenderedRows = HideOutOfRangeRenderedOrderRows(
-                    panel,
+                WarehouseViewRefresher.Refresh(
+                    new GameWarehouseViewRefreshRuntime(panel),
                     orders.Count);
+                reboundOrderCount = orders.Count;
             }
             catch (Exception exception)
             {
@@ -166,9 +173,14 @@ public sealed class OrderAutomationController : MonoBehaviour
 
             Plugin.ModLog.LogInfo(
                 $"Direct Ship All complete: reason={completionReason}, confirmed={_confirmedCount}, " +
+                $"confirmedItemQuantity={result?.ConfirmedItemQuantity ?? 0}, " +
+                $"confirmedOrderValue={result?.ConfirmedOrderValue ?? 0}, " +
                 $"insufficient={_insufficientCount}, duplicateProtected={_duplicateProtectedCount}, " +
+                $"recoverableFailures={result?.RecoverableFailureCount ?? 0}, " +
+                $"fatalFailures={result?.FatalFailureCount ?? 0}, " +
                 $"malformed={result?.MalformedCount ?? 0}, removedFromPanel={removedFromPanel}, " +
-                $"hiddenRenderedRows={hiddenRenderedRows}, snapshot={snapshot.Count}.");
+                $"reboundOrderCount={reboundOrderCount}, snapshot={snapshot.Count}.");
+            _shipAllButton?.ShowBatchResult(result, snapshot.Count);
             _batchActive = false;
         }
     }
@@ -188,38 +200,15 @@ public sealed class OrderAutomationController : MonoBehaviour
                     $"Skipped malformed order snapshot: orderId={order.OrderId}, " +
                     $"itemId={order.ItemId}, quantity={order.Quantity}.");
                 break;
-            case BatchEventKind.Failed:
+            case BatchEventKind.RecoverableFailure:
+                Plugin.ModLog.LogWarning(
+                    $"Order {order.OrderId} was left pending after a safe rollback: {batchEvent.Error}");
+                break;
+            case BatchEventKind.FatalFailure:
                 Plugin.ModLog.LogError(
                     $"Ship All stopped at order {order.OrderId}: {batchEvent.Error}");
                 break;
         }
-    }
-
-    private static int HideOutOfRangeRenderedOrderRows(
-        WarehousePanel panel,
-        int remainingOrderCount)
-    {
-        Il2CppSystem.Collections.Generic.Dictionary<GameObject, int>? renderedRows =
-            panel.onlineObjDic;
-        if (renderedRows == null)
-        {
-            return 0;
-        }
-
-        int hidden = 0;
-        foreach (var renderedRow in renderedRows)
-        {
-            GameObject? row = renderedRow.Key;
-            if (row == null || renderedRow.Value < remainingOrderCount)
-            {
-                continue;
-            }
-
-            row.SetActive(false);
-            hidden++;
-        }
-
-        return hidden;
     }
 
     private static int RemoveProcessedOrdersFromPanel(
@@ -260,10 +249,38 @@ public sealed class OrderAutomationController : MonoBehaviour
             snapshot.Add(new BatchOrder(
                 order.OrderId,
                 itemConfig?.itemID ?? 0,
-                order.ShopCount));
+                order.ShopCount,
+                order.TotalPrice));
         }
 
         return snapshot;
+    }
+
+    private sealed class GameWarehouseViewRefreshRuntime : IWarehouseViewRefreshRuntime
+    {
+        private readonly WarehousePanel _panel;
+
+        internal GameWarehouseViewRefreshRuntime(WarehousePanel panel)
+        {
+            _panel = panel;
+        }
+
+        public void RefreshPanel()
+        {
+            _panel.RefreshPanel();
+        }
+
+        public void ShowOrders(int count)
+        {
+            ScrollView.LoopScrollView? orderView = _panel.onlineLoopScrollView;
+            if (orderView == null || orderView.Pointer == IntPtr.Zero)
+            {
+                throw new InvalidOperationException(
+                    "warehouse online-order scroll view is unavailable");
+            }
+
+            orderView.ShowList(count);
+        }
     }
 
     private sealed class GameShipAllRuntime : IShipAllRuntime
@@ -288,25 +305,57 @@ public sealed class OrderAutomationController : MonoBehaviour
             }
         }
 
-        public int GetAvailable(BatchOrder order)
-        {
-            return _warehouse.GetItemCount(order.ItemId);
-        }
-
-        public bool TryShip(BatchOrder order, out string error)
+        public ShipAttemptResult TryShip(BatchOrder order)
         {
             if (!_ordersById.TryGetValue(order.OrderId, out OnLineOrderInfo? nativeOrder) ||
                 nativeOrder == null || nativeOrder.Pointer == IntPtr.Zero)
             {
-                error = $"native order {order.OrderId} is unavailable";
-                return false;
+                return ShipAttemptResult.RejectedSafe(
+                    $"native order {order.OrderId} is unavailable");
+            }
+
+            OnLineOrderStatus nativeStatus;
+            try
+            {
+                nativeStatus = nativeOrder.OrderStatus;
+            }
+            catch (Exception exception)
+            {
+                return ShipAttemptResult.Fatal(
+                    $"reading native status for order {order.OrderId} raised " +
+                    $"{exception.GetType().Name}: {exception.Message}");
+            }
+
+            if (nativeStatus != OnLineOrderStatus.WaitPay)
+            {
+                return ShipAttemptResult.AlreadyCommitted(
+                    $"native order status is {nativeStatus}");
+            }
+
+            int available;
+            try
+            {
+                available = _warehouse.GetItemCount(order.ItemId);
+            }
+            catch (Exception exception)
+            {
+                return ShipAttemptResult.Fatal(
+                    $"reading inventory for item {order.ItemId} raised " +
+                    $"{exception.GetType().Name}: {exception.Message}");
+            }
+
+            if (available < order.Quantity)
+            {
+                return ShipAttemptResult.Insufficient(
+                    available,
+                    $"required={order.Quantity}, available={available}");
             }
 
             WareItemInfo? inventoryItem = _warehouse.GetWareitemInfo(order.ItemId);
             if (inventoryItem == null || inventoryItem.Pointer == IntPtr.Zero)
             {
-                error = $"inventory item {order.ItemId} is unavailable";
-                return false;
+                return ShipAttemptResult.RejectedSafe(
+                    $"inventory item {order.ItemId} is unavailable");
             }
 
             GameShipmentCommitRuntime commitRuntime = new(
@@ -314,20 +363,23 @@ public sealed class OrderAutomationController : MonoBehaviour
                 _shop,
                 nativeOrder,
                 inventoryItem);
-            bool committed = ShipmentCommitter.TryCommit(
+            ShipmentCommitResult commit = ShipmentCommitter.Commit(
                 commitRuntime,
-                order.Quantity,
-                out error);
-            if (committed)
+                order.Quantity);
+            if (commit.State == ShipmentCommitState.Committed)
             {
-                if (!string.IsNullOrEmpty(error))
+                if (!string.IsNullOrEmpty(commit.Message))
                 {
-                    Plugin.ModLog.LogWarning($"Order {order.OrderId} committed with warning: {error}");
-                    error = string.Empty;
+                    Plugin.ModLog.LogWarning(
+                        $"Order {order.OrderId} committed with warning: {commit.Message}");
                 }
+
+                return ShipAttemptResult.Committed();
             }
 
-            return committed;
+            return commit.State == ShipmentCommitState.RejectedSafe
+                ? ShipAttemptResult.RejectedSafe(commit.Message)
+                : ShipAttemptResult.Fatal(commit.Message);
         }
 
         private sealed class GameShipmentCommitRuntime : IShipmentCommitRuntime
@@ -336,6 +388,7 @@ public sealed class OrderAutomationController : MonoBehaviour
             private readonly OnLineShopSystem _shop;
             private readonly OnLineOrderInfo _order;
             private readonly WareItemInfo _inventoryItem;
+            private readonly int _restoreTradePrice;
 
             internal GameShipmentCommitRuntime(
                 WarehouseSystem warehouse,
@@ -347,6 +400,7 @@ public sealed class OrderAutomationController : MonoBehaviour
                 _shop = shop;
                 _order = order;
                 _inventoryItem = inventoryItem;
+                _restoreTradePrice = inventoryItem.averageprice;
             }
 
             public int OrderId => _order.OrderId;
@@ -366,7 +420,10 @@ public sealed class OrderAutomationController : MonoBehaviour
 
             public void RestoreInventory(int quantity)
             {
-                _warehouse.AddItem(_inventoryItem, quantity);
+                for (int restored = 0; restored < quantity; restored++)
+                {
+                    _warehouse.AddItem(_inventoryItem, _restoreTradePrice);
+                }
             }
 
             public void TransitionToInDelivery()

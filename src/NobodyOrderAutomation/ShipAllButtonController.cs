@@ -12,6 +12,8 @@ internal sealed class ShipAllButtonController
     private const float HorizontalGap = 24f;
     private const float FallbackWidth = 262f;
     private const float FallbackHeight = 56f;
+    private const float PanelDiscoveryIntervalSeconds = 0.25f;
+    private const float LayoutRefreshIntervalSeconds = 0.25f;
 
     private WarehousePanel? _panel;
     private Button? _sourceButton;
@@ -19,40 +21,115 @@ internal sealed class ShipAllButtonController
     private Button? _button;
     private GameObject? _buttonObject;
     private RectTransform? _buttonRect;
-    private bool _creationFailed;
+    private Text? _legacyLabel;
+    private TextMeshProUGUI? _tmpLabel;
+    private float _statusTextUntil;
+    private float _nextPanelDiscoveryAt;
+    private float _nextCreationAttemptAt;
+    private float _nextLayoutRefreshAt;
+    private int _creationFailureCount;
+    private bool _templateDeferredLogged;
+    private string _lastCreationFailure = string.Empty;
 
     internal void Tick()
     {
-        WarehousePanel? panel = UnityEngine.Object.FindObjectOfType<WarehousePanel>();
-        bool warehouseVisible = panel != null
-            && panel.Pointer != IntPtr.Zero
-            && panel.gameObject != null
-            && panel.gameObject.activeInHierarchy;
-
-        if (!warehouseVisible)
+        float now = Time.unscaledTime;
+        WarehousePanel? panel = _panel;
+        if (!IsPanelVisible(panel))
         {
-            Reset();
-            return;
+            if (_panel != null || _buttonObject != null)
+            {
+                Reset();
+            }
+
+            if (now < _nextPanelDiscoveryAt)
+            {
+                return;
+            }
+
+            _nextPanelDiscoveryAt = now + PanelDiscoveryIntervalSeconds;
+            panel = UnityEngine.Object.FindObjectOfType<WarehousePanel>();
+            if (!IsPanelVisible(panel))
+            {
+                return;
+            }
+
+            _panel = panel;
+            _creationFailureCount = 0;
+            _nextCreationAttemptAt = now;
+            _templateDeferredLogged = false;
+            _lastCreationFailure = string.Empty;
         }
 
-        WarehousePanel activePanel = panel!;
-        bool panelChanged = _panel == null || _panel.Pointer != activePanel.Pointer;
-        if (panelChanged || (!IsButtonAlive() && !_creationFailed))
+        if (!IsButtonAlive())
         {
-            Reset();
-            _panel = activePanel;
-            TryCreateNativeButton(activePanel);
+            if (now < _nextCreationAttemptAt)
+            {
+                return;
+            }
+
+            ClearButtonState();
+            if (!TryCreateNativeButton(panel!))
+            {
+                _creationFailureCount++;
+                _nextCreationAttemptAt = now
+                    + ShipAllButtonRetryPolicy.GetDelaySeconds(_creationFailureCount);
+                return;
+            }
+
+            _creationFailureCount = 0;
+            _nextCreationAttemptAt = 0f;
+            _nextLayoutRefreshAt = now + LayoutRefreshIntervalSeconds;
+            _templateDeferredLogged = false;
+            _lastCreationFailure = string.Empty;
         }
 
         if (IsButtonAlive())
         {
-            ApplyNativeButtonLayout();
+            if (now >= _nextLayoutRefreshAt)
+            {
+                ApplyNativeButtonLayout();
+                _nextLayoutRefreshAt = now + LayoutRefreshIntervalSeconds;
+            }
+
             _button!.interactable = OrderAutomationController.FeatureEnabled
-                && !OrderAutomationController.BatchActive;
+                && !OrderAutomationController.BatchActive
+                && HasPendingOrders(panel!);
+
+            if (_statusTextUntil > 0f && now >= _statusTextUntil)
+            {
+                _statusTextUntil = 0f;
+                SetButtonText("Ship All");
+            }
         }
     }
 
+    internal void ShowBatchResult(BatchProcessResult? result, int snapshotCount)
+    {
+        string status = result == null
+            ? "Stopped"
+            : ShipAllButtonFeedback.Resolve(
+                result.ConfirmedCount,
+                result.InsufficientCount,
+                result.RecoverableFailureCount,
+                result.FatalFailureCount,
+                snapshotCount);
+        SetButtonText(status);
+        _statusTextUntil = Time.unscaledTime + 2.5f;
+    }
+
     internal void Reset()
+    {
+        ClearButtonState();
+        _panel = null;
+        _creationFailureCount = 0;
+        _nextCreationAttemptAt = 0f;
+        _nextLayoutRefreshAt = 0f;
+        _templateDeferredLogged = false;
+        _lastCreationFailure = string.Empty;
+    }
+
+    private void ClearButtonState()
     {
         if (_buttonObject != null)
         {
@@ -71,17 +148,24 @@ internal sealed class ShipAllButtonController
         _button = null;
         _buttonObject = null;
         _buttonRect = null;
-        _creationFailed = false;
-        _panel = null;
+        _legacyLabel = null;
+        _tmpLabel = null;
+        _statusTextUntil = 0f;
     }
 
-    private void TryCreateNativeButton(WarehousePanel panel)
+    private bool TryCreateNativeButton(WarehousePanel panel)
     {
         Button? source = panel.closeBtn;
         if (source == null || source.Pointer == IntPtr.Zero || source.gameObject == null)
         {
-            Plugin.ModLog.LogWarning("Ship All native button deferred: no visible warehouse close-button template is available.");
-            return;
+            if (!_templateDeferredLogged)
+            {
+                _templateDeferredLogged = true;
+                Plugin.ModLog.LogDebug(
+                    "Ship All native button deferred until the warehouse close-button template is available.");
+            }
+
+            return false;
         }
 
         GameObject? cleanButton = null;
@@ -92,8 +176,9 @@ internal sealed class ShipAllButtonController
             Transform? parent = source.transform.parent;
             if (sourceRect == null || parent == null)
             {
-                Plugin.ModLog.LogWarning("Ship All native button creation failed: close button lacks a usable UI parent.");
-                return;
+                LogCreationFailureOnce(
+                    "close button lacks a usable RectTransform or UI parent");
+                return false;
             }
 
             stage = "create clean root";
@@ -141,6 +226,7 @@ internal sealed class ShipAllButtonController
                 $"Clean Ship All button created beside template={source.gameObject.name}: " +
                 $"size=({buttonRect.rect.width:0.##},{buttonRect.rect.height:0.##}), " +
                 $"position=({buttonRect.anchoredPosition.x:0.##},{buttonRect.anchoredPosition.y:0.##}).");
+            return true;
         }
         catch (Exception exception)
         {
@@ -156,11 +242,35 @@ internal sealed class ShipAllButtonController
                 }
             }
 
-            _creationFailed = true;
-            Plugin.ModLog.LogWarning(
-                $"Ship All native button creation failed during {stage}: " +
-                $"{exception.GetType().Name}: {exception.Message}");
+            ClearButtonReferences();
+            LogCreationFailureOnce(
+                $"during {stage}: {exception.GetType().Name}: {exception.Message}");
+            return false;
         }
+    }
+
+    private void ClearButtonReferences()
+    {
+        _sourceButton = null;
+        _sourceRect = null;
+        _button = null;
+        _buttonObject = null;
+        _buttonRect = null;
+        _legacyLabel = null;
+        _tmpLabel = null;
+        _statusTextUntil = 0f;
+    }
+
+    private void LogCreationFailureOnce(string failure)
+    {
+        if (string.Equals(_lastCreationFailure, failure, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastCreationFailure = failure;
+        Plugin.ModLog.LogWarning(
+            $"Ship All native button creation failed {failure}; creation will be retried.");
     }
 
     private void ApplyNativeButtonLayout()
@@ -229,7 +339,7 @@ internal sealed class ShipAllButtonController
         destination.interactable = true;
     }
 
-    private static void CreateLabel(Transform parent, Button source)
+    private void CreateLabel(Transform parent, Button source)
     {
         Component? rawSourceText = source.GetComponentInChildren(Il2CppType.Of<Text>(), true);
         if (rawSourceText != null && rawSourceText.Pointer != IntPtr.Zero)
@@ -248,7 +358,7 @@ internal sealed class ShipAllButtonController
         CreateLegacyLabel(parent, null);
     }
 
-    private static void CreateLegacyLabel(Transform parent, Text? template)
+    private void CreateLegacyLabel(Transform parent, Text? template)
     {
         GameObject labelObject = new GameObject(
             "Label",
@@ -270,6 +380,8 @@ internal sealed class ShipAllButtonController
         rect.sizeDelta = Vector2.zero;
 
         Text label = new(rawText.Pointer);
+        _legacyLabel = label;
+        _tmpLabel = null;
         label.text = "Ship All";
         label.raycastTarget = false;
         label.alignment = TextAnchor.MiddleCenter;
@@ -290,7 +402,7 @@ internal sealed class ShipAllButtonController
         }
     }
 
-    private static void CreateTmpLabel(Transform parent, TMP_Text template)
+    private void CreateTmpLabel(Transform parent, TMP_Text template)
     {
         GameObject labelObject = new GameObject(
             "Label",
@@ -312,6 +424,8 @@ internal sealed class ShipAllButtonController
         rect.sizeDelta = Vector2.zero;
 
         TextMeshProUGUI label = new(rawText.Pointer);
+        _legacyLabel = null;
+        _tmpLabel = label;
         label.text = "Ship All";
         label.raycastTarget = false;
         label.font = template.font;
@@ -324,6 +438,54 @@ internal sealed class ShipAllButtonController
     private static void HandleClick()
     {
         OrderAutomationController.TryBeginShipAll();
+    }
+
+    private void SetButtonText(string text)
+    {
+        try
+        {
+            if (_legacyLabel != null && _legacyLabel.Pointer != IntPtr.Zero)
+            {
+                _legacyLabel.text = text;
+            }
+            else if (_tmpLabel != null && _tmpLabel.Pointer != IntPtr.Zero)
+            {
+                _tmpLabel.text = text;
+            }
+        }
+        catch
+        {
+            // A closing warehouse may destroy the label between the click and feedback.
+        }
+    }
+
+    private static bool IsPanelVisible(WarehousePanel? panel)
+    {
+        if (panel == null || panel.Pointer == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            return panel.gameObject != null && panel.gameObject.activeInHierarchy;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasPendingOrders(WarehousePanel panel)
+    {
+        try
+        {
+            return panel.waitOrderList != null && panel.waitOrderList.Count > 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private bool IsButtonAlive()
