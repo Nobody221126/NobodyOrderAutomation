@@ -1,6 +1,6 @@
 # Release checklist
 
-- [ ] Unit tests report 11/11 passed.
+- [ ] Unit tests report 49/49 passed.
 - [ ] Release build completes with zero warnings and zero errors.
 - [ ] Repository scan contains no saves, logs, credentials, absolute local paths, game assemblies, generated interop assemblies, or BepInEx binaries.
 - [ ] GitHub displays the root Source-Available License and current user-facing pages use source-available terminology.
@@ -14,5 +14,7 @@
 - [ ] Confirm packing animation and in-game time advancement are skipped.
 - [ ] Confirm online-shop revenue is recorded after day rollover.
 - [ ] Confirm the GitHub repository is public and the source link in the Nexus description works.
-- [ ] Add Nexus screenshots and upload the verified ZIP.
+- [ ] Follow [NEXUS_RELEASE_RUNBOOK.md](NEXUS_RELEASE_RUNBOOK.md) and upload only the verified release ZIP.
+- [ ] Confirm the Nexus file is Main/Primary, the mod version is current, and the security scan is cleared.
+- [ ] Delete local credential files and revoke any one-use Nexus API key.
 

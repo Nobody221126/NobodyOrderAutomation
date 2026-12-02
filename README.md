@@ -71,6 +71,10 @@ Create a release archive with:
 .\package.ps1
 ```
 
+For the verified GitHub and Nexus release procedure, identifiers, validation
+gates, and credential cleanup, see the
+[Nexus release runbook](docs/NEXUS_RELEASE_RUNBOOK.md).
+
 The plugin targets .NET 6 for BepInEx compatibility. The dependency-free test
 harness targets .NET 8. Game assemblies are referenced only from your local
 installation and are never copied into the release package.
